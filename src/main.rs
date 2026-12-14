@@ -32,8 +32,9 @@ fn main() -> io::Result<()> {
         size,
     };
     
-    let outp = serde_json::to_string(&descriptor).unwrap();
-    println!("{}", outp);
+    store_archive(&descriptor.hash)?;
+
+    println!("{}", serde_json::to_string(&descriptor).unwrap());
 
     Ok(())
 }
@@ -47,9 +48,10 @@ fn read_file_sha256_and_size(path: &str) -> io::Result<(String, usize)> {
 
 fn store_archive(digest: &str) -> io::Result<()> {
     let source_path = "layer.tar";
-    let destination_path = format!("/image/{}.tar", digest);
+    let digest_only = digest.split_once(':').ok_or(io::Error::new(io::ErrorKind::InvalidInput, "Invalid digest format"))?.1;
+    let destination_path = format!("image/blobs/sha256/{}", digest_only);
 
-    std::fs::create_dir_all("/image")?;
+    std::fs::create_dir_all("image/blobs/sha256/")?;
     std::fs::copy(source_path, destination_path)?;
     Ok(())
 }
