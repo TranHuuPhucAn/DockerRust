@@ -23,16 +23,37 @@ fn main() -> io::Result<()> {
 
     output.persist("layer.tar").map_err(|error| error.error)?;
 
-    let (hash, size) = read_file_sha256_and_size("layer.tar")?;
-    //println!("SHA256: {}, Size: {}", hash, size);
+    let (tar_hash, tar_size) = read_file_sha256_and_size("layer.tar")?;
 
     let descriptor = LayerDescriptor {
         media_type: String::from("application/vnd.oci.image.layer.v1.tar"),
-        hash,
-        size,
+        hash: tar_hash,
+        size: tar_size,
     };
     
-    store_archive(&descriptor.hash)?;
+    store_archive(&descriptor.hash, "layer.tar")?;
+
+    //Serialize the descriptor to JSON and print it
+    let descriptor_config = serde_json::json!({
+        "os": "linux",
+        "architecture": "arm64",
+        "config": {
+            "Entrypoint": ["/bin/sh", "/app/hello.sh"],
+            "WorkingDir": "/app"
+        },
+        "rootfs": {
+            "type": "layers",
+            "diff_ids": [descriptor.hash]
+        },
+    });
+
+
+    std::fs::write("image-config.json", serde_json::to_string(&descriptor_config).unwrap())?;
+
+    let (config_hash, _config_size) = read_file_sha256_and_size("image-config.json")?;
+    store_archive(&config_hash, "image-config.json")?;
+
+
 
     println!("{}", serde_json::to_string(&descriptor).unwrap());
 
@@ -46,12 +67,16 @@ fn read_file_sha256_and_size(path: &str) -> io::Result<(String, usize)> {
     Ok((hash, size))
 }
 
-fn store_archive(digest: &str) -> io::Result<()> {
-    let source_path = "layer.tar";
+fn store_archive(digest: &str, src_path: &str) -> io::Result<()> {
+
+    if !std::path::Path::new(src_path).exists() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("Source file {} not found", src_path)));
+    }  
+
     let digest_only = digest.split_once(':').ok_or(io::Error::new(io::ErrorKind::InvalidInput, "Invalid digest format"))?.1;
     let destination_path = format!("image/blobs/sha256/{}", digest_only);
 
     std::fs::create_dir_all("image/blobs/sha256/")?;
-    std::fs::copy(source_path, destination_path)?;
+    std::fs::copy(src_path, destination_path)?;
     Ok(())
 }
