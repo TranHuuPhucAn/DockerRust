@@ -1,5 +1,6 @@
 /target/
 /layer.tar
+/base.tar
 /image/
 image-config.json
 manifest.json

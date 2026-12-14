@@ -23,18 +23,14 @@ fn main() -> io::Result<()> {
 
     output.persist("layer.tar").map_err(|error| error.error)?;
 
-    let (tar_hash, tar_size) = read_file_sha256_and_size("layer.tar")?;
+    //layer.tar
+    let layer_descriptor = describe_and_store_archive("layer.tar", "application/vnd.oci.image.layer.v1.tar")?;
 
-    let layer_descriptor = Descriptor {
-        media_type: String::from("application/vnd.oci.image.layer.v1.tar"),
-        hash: tar_hash,
-        size: tar_size,
-    };
-    
-    store_archive(&layer_descriptor.hash, "layer.tar")?;
+    //base.tar
+    let base_descriptor = describe_and_store_archive("base.tar", "application/vnd.oci.image.layer.v1.tar")?;
 
-    //Serialize the descriptor to JSON and print it
-    let layer_descriptor_config = serde_json::json!({
+    //Serialize the descriptor to JSON 
+    let config_json = serde_json::json!({
         "os": "linux",
         "architecture": "arm64",
         "config": {
@@ -43,39 +39,29 @@ fn main() -> io::Result<()> {
         },
         "rootfs": {
             "type": "layers",
-            "diff_ids": [layer_descriptor.hash]
+            "diff_ids": [base_descriptor.hash, layer_descriptor.hash]
         },
     });
+    std::fs::write("image-config.json", serde_json::to_string(&config_json).unwrap())?;
 
+    let config_descriptor = describe_and_store_archive("image-config.json", "application/vnd.oci.image.config.v1+json")?;
 
-    std::fs::write("image-config.json", serde_json::to_string(&layer_descriptor_config).unwrap())?;
-
-    let (config_hash, config_size) = read_file_sha256_and_size("image-config.json")?;
-    let config_descriptor = Descriptor {
-        media_type: String::from("application/vnd.oci.image.config.v1+json"),
-        hash: config_hash,
-        size: config_size,
-    };
-    store_archive(&config_descriptor.hash, "image-config.json")?;
+    
 
     //assemble the manifest
-    let manifest = serde_json::json!({
+    let manifest_json = serde_json::json!({
         "schemaVersion": 2,
         "mediaType": "application/vnd.oci.image.manifest.v1+json",
         "config": config_descriptor,
         "layers": [
+            base_descriptor,
             layer_descriptor
         ]
     });
+    std::fs::write("manifest.json", serde_json::to_string(&manifest_json).unwrap())?;
 
-    std::fs::write("manifest.json", serde_json::to_string(&manifest).unwrap())?;
-    let (manifest_hash, manifest_size) = read_file_sha256_and_size("manifest.json")?;
-    let manifest_descriptor = Descriptor {
-        media_type: String::from("application/vnd.oci.image.manifest.v1+json"),
-        hash: manifest_hash,
-        size: manifest_size,
-    };
-    store_archive(&manifest_descriptor.hash, "manifest.json")?;
+    let manifest_descriptor = describe_and_store_archive("manifest.json", "application/vnd.oci.image.manifest.v1+json")?;
+
 
     let oci_layout = serde_json::json!({
         "imageLayoutVersion": "1.0.0"
@@ -91,7 +77,6 @@ fn main() -> io::Result<()> {
     });
     std::fs::write("image/index.json", serde_json::to_string(&index_json).unwrap())?;
 
-    println!("{}", serde_json::to_string(&layer_descriptor).unwrap());
 
     Ok(())
 }
@@ -115,4 +100,15 @@ fn store_archive(digest: &str, src_path: &str) -> io::Result<()> {
     std::fs::create_dir_all("image/blobs/sha256/")?;
     std::fs::copy(src_path, destination_path)?;
     Ok(())
+}
+
+fn describe_and_store_archive(path: &str, media_type: &str) -> io::Result<Descriptor> {
+    let (hash, size) = read_file_sha256_and_size(path)?;
+    let descriptor = Descriptor {
+        media_type: media_type.to_string(),
+        hash,
+        size,
+    };
+    store_archive(&descriptor.hash, path)?;
+    Ok(descriptor)
 }
