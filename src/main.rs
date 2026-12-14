@@ -6,7 +6,7 @@ use sha2::{Sha256, Digest};
 use serde::{Serialize, Deserialize};
 
 #[derive(Serialize, Deserialize)]
-struct LayerDescriptor {
+struct Descriptor {
     #[serde(rename = "mediaType")]
     pub media_type: String,
     #[serde(rename = "digest")]
@@ -25,16 +25,16 @@ fn main() -> io::Result<()> {
 
     let (tar_hash, tar_size) = read_file_sha256_and_size("layer.tar")?;
 
-    let descriptor = LayerDescriptor {
+    let layer_descriptor = Descriptor {
         media_type: String::from("application/vnd.oci.image.layer.v1.tar"),
         hash: tar_hash,
         size: tar_size,
     };
     
-    store_archive(&descriptor.hash, "layer.tar")?;
+    store_archive(&layer_descriptor.hash, "layer.tar")?;
 
     //Serialize the descriptor to JSON and print it
-    let descriptor_config = serde_json::json!({
+    let layer_descriptor_config = serde_json::json!({
         "os": "linux",
         "architecture": "arm64",
         "config": {
@@ -43,19 +43,43 @@ fn main() -> io::Result<()> {
         },
         "rootfs": {
             "type": "layers",
-            "diff_ids": [descriptor.hash]
+            "diff_ids": [layer_descriptor.hash]
         },
     });
 
 
-    std::fs::write("image-config.json", serde_json::to_string(&descriptor_config).unwrap())?;
+    std::fs::write("image-config.json", serde_json::to_string(&layer_descriptor_config).unwrap())?;
 
-    let (config_hash, _config_size) = read_file_sha256_and_size("image-config.json")?;
-    store_archive(&config_hash, "image-config.json")?;
+    let (config_hash, config_size) = read_file_sha256_and_size("image-config.json")?;
+    let config_descriptor = Descriptor {
+        media_type: String::from("application/vnd.oci.image.config.v1+json"),
+        hash: config_hash,
+        size: config_size,
+    };
+    store_archive(&config_descriptor.hash, "image-config.json")?;
+
+    //assemble the manifest
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": config_descriptor,
+        "layers": [
+            layer_descriptor
+        ]
+    });
+
+    std::fs::write("manifest.json", serde_json::to_string(&manifest).unwrap())?;
+    let (manifest_hash, manifest_size) = read_file_sha256_and_size("manifest.json")?;
+    let manifest_descriptor = Descriptor {
+        media_type: String::from("application/vnd.oci.image.manifest.v1+json"),
+        hash: manifest_hash,
+        size: manifest_size,
+    };
+    store_archive(&manifest_descriptor.hash, "manifest.json")?;
 
 
 
-    println!("{}", serde_json::to_string(&descriptor).unwrap());
+    println!("{}", serde_json::to_string(&layer_descriptor).unwrap());
 
     Ok(())
 }
