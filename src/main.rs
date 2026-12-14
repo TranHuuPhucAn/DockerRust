@@ -77,7 +77,19 @@ fn main() -> io::Result<()> {
     };
     store_archive(&manifest_descriptor.hash, "manifest.json")?;
 
+    let oci_layout = serde_json::json!({
+        "imageLayoutVersion": "1.0.0"
+    });
+    std::fs::write("image/oci-layout", serde_json::to_string(&oci_layout).unwrap())?;
 
+    let index_json = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            manifest_descriptor
+        ]
+    });
+    std::fs::write("image/index.json", serde_json::to_string(&index_json).unwrap())?;
 
     println!("{}", serde_json::to_string(&layer_descriptor).unwrap());
 
