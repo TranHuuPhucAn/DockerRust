@@ -5,6 +5,7 @@ use tempfile::NamedTempFile;
 use sha2::{Sha256, Digest};
 use serde::{Serialize, Deserialize};
 
+
 #[derive(Serialize, Deserialize)]
 struct Descriptor {
     #[serde(rename = "mediaType")]
@@ -14,7 +15,40 @@ struct Descriptor {
     pub size: usize,
 }
 
+
+
 fn main() -> io::Result<()> {
+    
+    let args: Vec<String> = std::env::args().collect();
+
+    // Check if there is any argument passed
+    if args.len() < 2 {
+        default_run()?;
+        return Ok(());
+    }
+    let query = &args[1];
+    if query == "bundle" {
+        // Check if the correct number of arguments is provided for the "bundle" command
+        if args.len() != 4 {
+            eprintln!("Usage: bundle <image-dir> <bundle-dir>");
+            std::process::exit(1);
+        }
+        bundle_run(&args[2], &args[3])?;
+    }
+
+    if query == "run" {
+        // Check if the correct number of arguments is provided for the "run" command
+        if args.len() != 3 {
+            eprintln!("Usage: run <bundle-dir>");
+            std::process::exit(1);
+        }
+        run_run(&args[2])?;
+
+    }
+    Ok(())
+}
+
+fn default_run() -> io::Result<()> {
     let mut output = NamedTempFile::new_in(".")?;
     let mut layer = Builder::new(output.as_file_mut());
     layer.follow_symlinks(false);
@@ -77,8 +111,97 @@ fn main() -> io::Result<()> {
     });
     std::fs::write("image/index.json", serde_json::to_string(&index_json).unwrap())?;
 
+    Ok(())
+}
+
+fn bundle_run(image_dir: &str, bundle_dir: &str) -> io::Result<()> {
+    if !std::path::Path::new(image_dir).exists() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("Image directory {} not found", image_dir)));
+    }
+    std::fs::create_dir_all(bundle_dir)?;
+
+    let index_json = path_to_json(&format!("{}/index.json", image_dir))?;
+
+    let manifest_digest = &index_json["manifests"][0]["digest"].as_str().ok_or(io::Error::new(io::ErrorKind::InvalidData, "Manifest digest not found"))?;
+    let manifest_json = digest_to_json(manifest_digest, image_dir)?;
+
+
+    let config_digest = &manifest_json["config"]["digest"].as_str().ok_or(io::Error::new(io::ErrorKind::InvalidData, "Config digest not found"))?;
+    let config_json = digest_to_json(config_digest, image_dir)?;
+
+    let layers = manifest_json["layers"].as_array().ok_or(io::Error::new(io::ErrorKind::InvalidData, "Layers not found"))?;
+    for layer_descriptor in layers {
+        let layer_digest = layer_descriptor["digest"].as_str().ok_or(io::Error::new(io::ErrorKind::InvalidData, "Layer digest not found"))?;
+        digest_to_tar(layer_digest, image_dir, bundle_dir)?;
+    }
+
+    let bundle_config_json = serde_json::json!({
+        "ociVersion": "1.2.1",
+        "root": {
+            "path": "rootfs"
+        },
+        "process": {
+            "user": {
+                "uid": 0,
+                "gid": 0
+            },
+            "args": config_json["config"]["Entrypoint"].as_array().ok_or(io::Error::new(io::ErrorKind::InvalidData, "Entrypoint not found"))?.iter().map(|arg| arg.as_str().unwrap_or("").to_string()).collect::<Vec<String>>(),
+            "cwd": config_json["config"]["WorkingDir"].as_str().ok_or(io::Error::new(io::ErrorKind::InvalidData, "WorkingDir not found"))?.to_string(),
+        }
+    });
+    std::fs::write(format!("{}/config.json", bundle_dir), serde_json::to_string(&bundle_config_json).unwrap())?;
 
     Ok(())
+}
+
+fn run_run(bundle_dir: &str) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        run_run_linux(bundle_dir)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(io::Error::new(io::ErrorKind::Other, "run command is only supported on Linux"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_run_linux(bundle_dir: &str) -> io::Result<()>{
+    use std::os::unix::process::CommandExt;
+
+    //get root.path, process.cwd and process.args.
+    let bundle_config_json = path_to_json(&format!("{}/config.json", bundle_dir))?;
+    let root_path = bundle_config_json["root"]["path"].as_str().ok_or(io::Error::new(io::ErrorKind::InvalidData, "Root path not found"))?;
+    let process_args = bundle_config_json["process"]["args"].as_array().ok_or(io::Error::new(io::ErrorKind::InvalidData, "Process args not found"))?.iter().map(|arg| arg.as_str().unwrap_or("").to_string()).collect::<Vec<String>>();
+    let process_cwd = bundle_config_json["process"]["cwd"].as_str().ok_or(io::Error::new(io::ErrorKind::InvalidData, "Process cwd not found"))?;
+
+    // Check that the argument array has a program and that the configured program and working directory are absolute paths for this exercise.
+    if process_args.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "No program specified in process args"));
+    }
+    if !std::path::Path::new(&process_args[0]).is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Program path is not absolute"));
+    }
+    if !std::path::Path::new(process_cwd).is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "Process cwd is not absolute"));
+    }
+
+    // Change the root directory to the bundle's rootfs path.
+    let rootfs_path = std::path::Path::new(bundle_dir).join(root_path);
+    nix::unistd::chroot(rootfs_path.as_path())?;
+
+    std::env::set_current_dir(process_cwd)?;
+
+    // build a Command with the first process.args value
+    let mut command = std::process::Command::new(&process_args[0]);
+    if process_args.len() > 1 {
+        command.args(&process_args[1..]);
+    }
+
+    command.current_dir(process_cwd);
+
+
+    Err(command.exec())
 }
 
 fn read_file_sha256_and_size(path: &str) -> io::Result<(String, usize)> {
@@ -111,4 +234,30 @@ fn describe_and_store_archive(path: &str, media_type: &str) -> io::Result<Descri
     };
     store_archive(&descriptor.hash, path)?;
     Ok(descriptor)
+}
+
+fn get_digest_no_sha256(digest: &str) -> io::Result<&str> {
+    let outp = &digest.split_once(':').ok_or(io::Error::new(io::ErrorKind::InvalidInput, "Invalid digest format"))?.1;
+    Ok(outp)
+}
+
+fn path_to_json(path: &str) -> io::Result<serde_json::Value> {
+    let file = std::fs::File::open(path)?;
+    let json: serde_json::Value = serde_json::from_reader(file)?;
+    Ok(json)
+}
+
+fn digest_to_json(digest: &str, path: &str) -> io::Result<serde_json::Value> {
+    let digest_no_sha256 = get_digest_no_sha256(digest)?;
+    let json_path = format!("{}/blobs/sha256/{}", path, digest_no_sha256);
+    Ok(path_to_json(&json_path)?)
+}
+
+fn digest_to_tar(digest: &str, digest_path: &str, save_path: &str) -> io::Result<()> {
+    let digest_no_sha256 = get_digest_no_sha256(digest)?;
+    let tar_path = format!("{}/blobs/sha256/{}", digest_path, digest_no_sha256);
+    let tar_file = std::fs::File::open(tar_path)?;
+    let mut archive = tar::Archive::new(tar_file);
+    archive.unpack(format!("{}/rootfs", save_path))?;
+    Ok(())
 }
