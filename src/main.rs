@@ -168,6 +168,7 @@ fn run_run(bundle_dir: &str) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn run_run_linux(bundle_dir: &str) -> io::Result<()>{
     use std::os::unix::process::CommandExt;
+    use nix::sched::CloneFlags;
 
     //get root.path, process.cwd and process.args.
     let bundle_config_json = path_to_json(&format!("{}/config.json", bundle_dir))?;
@@ -185,6 +186,14 @@ fn run_run_linux(bundle_dir: &str) -> io::Result<()>{
     if !std::path::Path::new(process_cwd).is_absolute() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Process cwd is not absolute"));
     }
+
+
+    if let Some(value) = bundle_config_json.get("hostname") {
+        let hostname = value.as_str().ok_or(io::Error::new(io::ErrorKind::InvalidData, "Hostname is not a string"))?;
+        nix::sched::unshare(CloneFlags::CLONE_NEWUTS)?;
+        nix::unistd::sethostname(hostname)?;
+    }
+    
 
     // Change the root directory to the bundle's rootfs path.
     let rootfs_path = std::path::Path::new(bundle_dir).join(root_path);
