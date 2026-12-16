@@ -3,6 +3,8 @@ use std::io;
 use tar::Builder;
 use tempfile::NamedTempFile;
 use sha2::{Sha256, Digest};
+use std::num::NonZeroU32;
+use std::path::Path;
 use serde::{Serialize, Deserialize};
 
 
@@ -28,7 +30,6 @@ fn main() -> io::Result<()> {
     }
     let query = &args[1];
     if query == "bundle" {
-        // Check if the correct number of arguments is provided for the "bundle" command
         if args.len() != 4 {
             eprintln!("Usage: bundle <image-dir> <bundle-dir>");
             std::process::exit(1);
@@ -37,13 +38,38 @@ fn main() -> io::Result<()> {
     }
 
     if query == "run" {
-        // Check if the correct number of arguments is provided for the "run" command
-        if args.len() != 3 {
-            eprintln!("Usage: run <bundle-dir>");
-            std::process::exit(1);
-        }
-        run_run(&args[2])?;
+        let (bundle_dir, limit) = match &args[2..] {
+            [bundle_dir] => (bundle_dir.as_str(), None),
+            [bundle_dir, cgroup_dir, max_tasks] => {
+                let cgroup_dir = std::path::Path::new(cgroup_dir);
+                if !cgroup_dir.is_absolute() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "cgroup-dir must be an absolute path"));
+                }
 
+                let max_tasks = max_tasks.parse::<NonZeroU32>().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "max-tasks must be a positive integer"))?;
+                (bundle_dir.as_str(), Some((cgroup_dir, max_tasks)))
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Usage: run <bundle-dir> [<cgroup-dir> <max-tasks>]")),
+        };
+        run_run(bundle_dir, limit)?;
+
+    }
+
+    if query == "run-pid" {
+        let (bundle_dir, limit) = match &args[2..] {
+            [bundle_dir] => (bundle_dir.as_str(), None),
+            [bundle_dir, cgroup_dir, max_tasks] => {
+                let cgroup_dir = std::path::Path::new(cgroup_dir);
+                if !cgroup_dir.is_absolute() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "cgroup-dir must be an absolute path"));
+                }
+
+                let max_tasks = max_tasks.parse::<NonZeroU32>().map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "max-tasks must be a positive integer"))?;
+                (bundle_dir.as_str(), Some((cgroup_dir, max_tasks)))
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "Usage: run-pid <bundle-dir> [<cgroup-dir> <max-tasks>]")),
+        };
+        run_run_pid(bundle_dir, limit)?;
     }
     Ok(())
 }
@@ -154,10 +180,10 @@ fn bundle_run(image_dir: &str, bundle_dir: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn run_run(bundle_dir: &str) -> io::Result<()> {
+fn run_run(bundle_dir: &str, limit: Option<(&Path, NonZeroU32)>) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        run_run_linux(bundle_dir)
+        run_run_linux(bundle_dir, limit)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -165,10 +191,44 @@ fn run_run(bundle_dir: &str) -> io::Result<()> {
     }
 }
 
+fn run_run_pid(bundle_dir: &str, limit: Option<(&Path, NonZeroU32)>) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        run_run_pid_linux(bundle_dir, limit)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(io::Error::new(io::ErrorKind::Other, "run-pid command is only supported on Linux"))
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn run_run_linux(bundle_dir: &str) -> io::Result<()>{
-    use std::os::unix::process::CommandExt;
+fn run_run_pid_linux(bundle_dir: &str, limit: Option<(&Path, NonZeroU32)>) -> io::Result<()> {
+    let exe_path = std::env::current_exe()?;
+    let exe_path_str = exe_path.to_str().ok_or(io::Error::new(io::ErrorKind::InvalidData, "Executable path is not valid UTF-8"))?;
+
+    nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWPID)?;
+
+    let mut child = std::process::Command::new(exe_path_str);
+    child.arg("run").arg(bundle_dir);
+    if let Some((cgroup_dir, max_tasks)) = limit {
+        child.arg(cgroup_dir).arg(max_tasks.to_string());
+    }
+
+    let status = child.status()?;
+
+    if let Some(code) = status.code() {
+        std::process::exit(code);
+    } else {
+        return Err(io::Error::new(io::ErrorKind::Other, "Child process terminated by signal"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_run_linux(bundle_dir: &str, limit: Option<(&Path, NonZeroU32)>) -> io::Result<()> {
+    use std::os::unix::process::CommandExt; 
     use nix::sched::CloneFlags;
+    use std::io::Write;
 
     //get root.path, process.cwd and process.args.
     let bundle_config_json = path_to_json(&format!("{}/config.json", bundle_dir))?;
@@ -194,6 +254,26 @@ fn run_run_linux(bundle_dir: &str) -> io::Result<()>{
         nix::unistd::sethostname(hostname)?;
     }
     
+
+    if let Some((cgroup_dir, max_tasks)) = limit {
+        let cgroup_procs_path = cgroup_dir.join("cgroup.procs");
+        let cgroup_pids_max_path = cgroup_dir.join("pids.max");
+
+        let mut cgroup_procs_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cgroup_procs_path)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to open {}: {}", cgroup_procs_path.display(), e)))?;
+        let mut cgroup_pids_max_file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cgroup_pids_max_path)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to open {}: {}", cgroup_pids_max_path.display(), e)))?;
+        cgroup_pids_max_file
+        .write_all(max_tasks.get().to_string().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to write to {}: {}", cgroup_pids_max_path.display(), e)))?;
+        cgroup_procs_file
+        .write_all(b"0")
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to write to {}: {}", cgroup_procs_path.display(), e)))?;
+    }
 
     // Change the root directory to the bundle's rootfs path.
     let rootfs_path = std::path::Path::new(bundle_dir).join(root_path);
